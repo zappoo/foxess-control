@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.21.1
+
+Patch on v1.0.21 for a FoxESS account that can see more than one plant.
+Deliberately not based on v1.0.22: that release's startup schedule
+reconcile deletes user schedule groups (upstream issue #47).
+
+### Fixed
+- **WebSocket subscribed to the wrong plant when the API key can see more than one station** (upstream [#51](https://github.com/nicois/foxess-control/issues/51)). `Inverter.get_plant_id()` took `plants[0]` from `/op/v0/plant/list` and never checked which station contains the configured inverter serial, so the real-time feed — and BMS battery-id discovery, which uses the same plant id — streamed the other site. After the socket connected, solar, house load, charge power and SoC matched the other plant while REST (`data_freshness=api`) had been correct. A single-plant account still uses that only plant and does not make extra API calls. A multi-plant account resolves the station from `/op/v0/device/list` (`deviceSN` + `stationID`), then `/op/v0/device/detail`, then each plant's `/op/v0/plant/detail` module list. If nothing contains the serial, an error is logged and the WebSocket is not opened against `plants[0]` (REST polling continues). Frames that carry a device serial are discarded when it is not the configured inverter.
+
 ## 1.0.21
 
 Consolidates the 1.0.21-beta.1 … beta.4 pre-releases. Headline: a series of

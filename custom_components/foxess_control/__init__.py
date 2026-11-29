@@ -1175,6 +1175,8 @@ async def _maybe_start_realtime_ws(hass: HomeAssistant) -> None:
         # returns True so a stale/dropped WS still reconnects (D-008/D-009).
         return _should_start_realtime_ws(hass)
 
+    raw_serial = entry.data.get(CONF_DEVICE_SERIAL)
+    device_sn = raw_serial if isinstance(raw_serial, str) else None
     ws = FoxESSRealtimeWS(
         plant_id,
         web_session,
@@ -1182,6 +1184,7 @@ async def _maybe_start_realtime_ws(hass: HomeAssistant) -> None:
         on_disconnect,
         ws_url=_ws_url,
         should_reconnect=_should_reconnect,
+        device_sn=device_sn,
     )
     try:
         await ws.async_connect()

@@ -33,12 +33,25 @@ FoxESS Control polls real-time inverter data (battery SoC, charge/discharge powe
 
 ### HACS (recommended)
 
+> **This fork, release v1.0.21.1.** Add
+> `https://github.com/zappoo/foxess-control` as a custom repository with
+> category **Integration**. When HACS offers a version, select
+> **v1.0.21.1** and turn **auto-update off**. That release picks the
+> plant that contains the configured inverter serial (upstream
+> [#51](https://github.com/nicois/foxess-control/issues/51)) and is
+> based on v1.0.21. Do not install the fork's default branch `main`:
+> that is upstream v1.0.22, whose startup schedule reconcile deletes
+> user schedule groups
+> ([#47](https://github.com/nicois/foxess-control/issues/47)). With no
+> GitHub Release published, HACS installs `main`; once v1.0.21.1 exists,
+> choose that release explicitly.
+
 1. Open HACS in your Home Assistant instance.
 2. Go to **Integrations**.
 3. Click the three-dot menu in the top right and select **Custom repositories**.
-4. Add the repository URL (e.g. `https://github.com/nicois/foxess-control`) with category **Integration**.
+4. Add `https://github.com/zappoo/foxess-control` with category **Integration**.
 5. Click **Add**.
-6. Search for "FoxESS Control" in the HACS integrations list and click **Download**.
+6. Search for "FoxESS Control", download **v1.0.21.1**, and turn **auto-update off** before installing.
 7. Restart Home Assistant.
 
 > **Important — it won't appear by itself.** HACS only *downloads* the files. After the restart, FoxESS Control will **not** show up on its own under Settings → Devices & Services. You must add it: go to **Settings → Devices & Services → ＋ Add Integration**, search for **FoxESS Control**, and follow the [Configuration](#configuration) steps below. (This is normal for HACS integrations — downloading and adding are two separate steps.)
