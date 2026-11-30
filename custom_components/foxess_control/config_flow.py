@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping
+from typing import Any
 
 import requests
 import voluptuous as vol
@@ -59,9 +60,6 @@ from .smart_battery.config_flow_base import (
     entity_mapping_schema,
 )
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
 # Map foxess_modbus original_name → our CONF_* key.
 _MODBUS_NAME_MAP: dict[str, str] = {
     "Work Mode": CONF_WORK_MODE_ENTITY,
@@ -81,9 +79,15 @@ _MODBUS_NAME_MAP: dict[str, str] = {
 
 
 def _configured_serial(entry: ConfigEntry) -> str | None:
-    """Return the inverter serial stored on a config entry, if any."""
+    """Return the inverter serial stored on a config entry, if any.
+
+    ``ConfigEntry.data`` is a ``MappingProxyType``, not a ``dict``.
+    Treating only a plain dict as readable made the serial look missing,
+    so any foxess_modbus entry (including another site's) was treated as
+    this inverter and the options submit was handed to the mapping schema.
+    """
     data = entry.data
-    raw = data.get(CONF_DEVICE_SERIAL) if isinstance(data, dict) else None
+    raw = data.get(CONF_DEVICE_SERIAL) if isinstance(data, Mapping) else None
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
     return None

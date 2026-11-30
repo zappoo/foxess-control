@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.21.3
+
+### Fixed
+- **Options submit failed with "not a valid option" on every field** after the blank foxess_modbus mapping change. Two mistakes sent the options payload into the mapping schema. `ConfigEntry.data` is a `MappingProxyType`, so the serial check never saw the configured inverter and any foxess_modbus entry (including another site's) opened the mapping step. The blank-field check was a plain function, which Home Assistant cannot serialize as a form; the options screen stayed up while the flow had already moved to that schema, and the next submit rejected `min_soc_on_grid`, `polling_interval`, `ws_mode`, and the rest as unknown keys. The serial is read from any mapping, a cleared entity field is still an entity selector (so the mapping form can be shown), and a non-matching foxess_modbus install saves the options and stays on the cloud API. The minimum SoC field also accepts the slider's float.
+
 ## 1.0.21.2
 
 ### Fixed

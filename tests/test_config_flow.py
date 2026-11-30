@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import requests
+import voluptuous_serialize
+from homeassistant.helpers import config_validation as cv
 
 from custom_components.foxess_control.config_flow import (
     FoxessControlConfigFlow,
@@ -29,6 +31,20 @@ from custom_components.foxess_control.const import (
     CONF_WORK_MODE_ENTITY,
 )
 from custom_components.foxess_control.foxess.client import FoxESSApiError
+
+# Values from the options screen: slider float, the numeric defaults, and ws_mode.
+_OPTIONS_SUBMIT = {
+    "min_soc_on_grid": 15.0,
+    "battery_capacity_kwh": 0,
+    "min_power_change": 500,
+    "api_min_soc": 11,
+    "polling_interval": 300,
+    "bms_polling_interval": 300,
+    "charge_headroom": 10,
+    "grid_export_limit": 5000,
+    "additional_pv_power_variable": "",
+    "ws_mode": "auto",
+}
 
 
 def _make_hass() -> MagicMock:
@@ -155,7 +171,7 @@ class TestConfigFlow:
 def _make_options_flow(
     options: dict[str, object] | None = None,
     has_modbus: bool = False,
-    data: dict[str, object] | None = None,
+    data: dict[str, object] | MappingProxyType[str, object] | None = None,
 ) -> FoxessControlOptionsFlow:
     """Create an options flow with mocked hass."""
     config_entry = MagicMock()
@@ -374,6 +390,101 @@ class TestOptionsFlow:
         assert CONF_WORK_MODE_ENTITY not in saved
         assert CONF_CHARGE_POWER_ENTITY not in saved
         assert CONF_MIN_SOC_ENTITY not in saved
+
+
+def _cloud_entry_data(serial: str = "KH10SERIAL") -> MappingProxyType[str, str]:
+    """Entry data the way Home Assistant stores it (not a plain dict)."""
+    return MappingProxyType(
+        {CONF_DEVICE_SERIAL: serial, CONF_WEB_USERNAME: "owner@example.com"}
+    )
+
+
+async def _options_schema(flow: FoxessControlOptionsFlow) -> Any:
+    """Open the options form and return the schema HA validates on submit."""
+    flow.async_show_form = MagicMock(return_value={"type": "form", "step_id": "init"})
+    await flow.async_step_init(None)
+    return flow.async_show_form.call_args.kwargs["data_schema"]
+
+
+class TestOptionsFormSubmit:
+    """Submit the main options form the way the UI does, schema first."""
+
+    @pytest.mark.asyncio
+    async def test_defaults_save_when_no_modbus(self) -> None:
+        flow = _make_options_flow({}, data=_cloud_entry_data())
+        schema = await _options_schema(flow)
+        submitted = schema(dict(_OPTIONS_SUBMIT))
+        flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+
+        await flow.async_step_init(submitted)
+
+        saved = flow.async_create_entry.call_args.kwargs["data"]
+        assert saved["min_soc_on_grid"] == 15
+        assert saved["battery_capacity_kwh"] == 0
+        assert saved["min_power_change"] == 500
+        assert saved["api_min_soc"] == 11
+        assert saved["polling_interval"] == 300
+        assert saved["bms_polling_interval"] == 300
+        assert saved["charge_headroom"] == 10
+        assert saved["grid_export_limit"] == 5000
+        assert saved["ws_mode"] == "auto"
+        assert CONF_WORK_MODE_ENTITY not in saved
+
+    @pytest.mark.asyncio
+    async def test_defaults_save_when_other_site_modbus_present(self) -> None:
+        """A second site's foxess_modbus must not capture the options submit."""
+        flow = _make_options_flow({}, has_modbus=True, data=_cloud_entry_data())
+        schema = await _options_schema(flow)
+        submitted = schema(dict(_OPTIONS_SUBMIT))
+        flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+        flow.async_show_form = MagicMock(return_value={"type": "form"})
+
+        with patch(
+            "custom_components.foxess_control.config_flow._detect_foxess_modbus_entities",
+            return_value={},
+        ):
+            await flow.async_step_init(submitted)
+
+        flow.async_show_form.assert_not_called()
+        saved = flow.async_create_entry.call_args.kwargs["data"]
+        assert saved["polling_interval"] == 300
+        assert saved["ws_mode"] == "auto"
+        assert CONF_WORK_MODE_ENTITY not in saved
+
+    @pytest.mark.asyncio
+    async def test_defaults_then_blank_mapping_when_modbus_matches(self) -> None:
+        flow = _make_options_flow({}, has_modbus=True, data=_cloud_entry_data())
+        schema = await _options_schema(flow)
+        submitted = schema(dict(_OPTIONS_SUBMIT))
+        flow.async_show_form = MagicMock(return_value={"type": "form"})
+
+        with patch(
+            "custom_components.foxess_control.config_flow._detect_foxess_modbus_entities",
+            return_value={CONF_WORK_MODE_ENTITY: "select.kh10_work_mode"},
+        ):
+            await flow.async_step_init(submitted)
+
+        assert flow.async_show_form.call_args.kwargs["step_id"] == "modbus"
+        mapping_schema = flow.async_show_form.call_args.kwargs["data_schema"]
+        # Must serialize; a plain function validator aborts the step and the
+        # next submit is checked against this schema ("not a valid option").
+        serialized = voluptuous_serialize.convert(
+            mapping_schema, custom_serializer=cv.custom_serializer
+        )
+        assert isinstance(serialized, list)
+        assert any(
+            isinstance(field, dict) and field.get("name") == CONF_WORK_MODE_ENTITY
+            for field in serialized
+        )
+        blanks = mapping_schema(
+            {CONF_WORK_MODE_ENTITY: "", CONF_CHARGE_POWER_ENTITY: None}
+        )
+        flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+        await flow.async_step_modbus(blanks)
+        saved = flow.async_create_entry.call_args.kwargs["data"]
+        assert saved["min_soc_on_grid"] == 15
+        assert saved["ws_mode"] == "auto"
+        assert CONF_WORK_MODE_ENTITY not in saved
 
 
 class TestReconfigureFlow:

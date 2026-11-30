@@ -116,7 +116,7 @@ def battery_options_schema(
             vol.Optional(
                 CONF_MIN_SOC_ON_GRID,
                 default=opts.get(CONF_MIN_SOC_ON_GRID, DEFAULT_MIN_SOC_ON_GRID),
-            ): vol.All(int, vol.Range(min=0, max=100)),
+            ): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
             vol.Optional(
                 CONF_BATTERY_CAPACITY_KWH,
                 default=opts.get(CONF_BATTERY_CAPACITY_KWH, 0.0),
@@ -233,15 +233,9 @@ def entity_mapping_schema(
             return vol.Optional(conf_key, description={"suggested_value": current})
         return vol.Optional(conf_key)
 
-    select_selector = _optional_entity(
-        EntitySelector(EntitySelectorConfig(domain="select"))
-    )
-    number_selector = _optional_entity(
-        EntitySelector(EntitySelectorConfig(domain="number"))
-    )
-    sensor_selector = _optional_entity(
-        EntitySelector(EntitySelectorConfig(domain="sensor"))
-    )
+    select_selector = _BlankableEntitySelector(EntitySelectorConfig(domain="select"))
+    number_selector = _BlankableEntitySelector(EntitySelectorConfig(domain="number"))
+    sensor_selector = _BlankableEntitySelector(EntitySelectorConfig(domain="sensor"))
 
     return vol.Schema(
         {
@@ -290,20 +284,20 @@ def build_entity_map(opts: Any) -> dict[str, tuple[str, str]]:
     return mapping
 
 
-def _optional_entity(selector: EntitySelector) -> Any:
-    """Accept a cleared entity selector as well as a real entity id.
+class _BlankableEntitySelector(EntitySelector):
+    """Entity selector that also accepts a cleared field.
 
-    Home Assistant submits a cleared selector as ``""`` or omits it.
-    ``None`` is accepted too. A real entity id is still checked by the
-    selector (domain and entity-id shape).
+    A bare function wrapper cannot be serialized into the options form.
+    Home Assistant then fails the submit and the next attempt validates
+    the options payload against this mapping schema, which rejects every
+    options key ("not a valid option"). Staying a real selector keeps the
+    mapping form renderable, and a blank ``""`` / ``None`` means "no entity".
     """
 
-    def _validate(value: Any) -> Any:
-        if value is None or (isinstance(value, str) and not value.strip()):
+    def __call__(self, data: Any) -> Any:
+        if data is None or (isinstance(data, str) and not data.strip()):
             return ""
-        return selector(value)
-
-    return _validate
+        return super().__call__(data)
 
 
 def detect_entities(
