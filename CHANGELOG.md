@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.21.2
+
+### Fixed
+- **foxess_modbus entity mapping rejected every cleared field** (upstream [#33](https://github.com/nicois/foxess-control/issues/33)). After the web-credentials step, a Home Assistant that also has foxess_modbus installed showed "foxess_modbus Entity Mapping" and told you to clear the fields to stay on the cloud API. Submitting those blanks failed on every selector with "Entity is neither a valid entity ID nor a valid UUID", because each optional field defaulted to `""` and the entity selector validates that string. Detected entities are now a suggested value, not a default, and a submitted `""` or `None` is accepted as "no entity". A foxess_modbus device whose serial does not match the configured inverter is not pre-filled; when nothing matches and the entry is not already in entity mode, the mapping step is skipped and the cloud API is kept.
+
 ## 1.0.21.1
 
 Patch on v1.0.21 for a FoxESS account that can see more than one plant.
