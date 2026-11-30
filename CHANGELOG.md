@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.21.4
+
+### Fixed
+- **Work mode lagged the schedule by minutes while the WebSocket was live.** `sensor` work mode is not in the FoxESS realtime frames (they carry power, SoC, and grid status only). It is computed from the scheduler groups, and that read ran only on the REST poll (default 5 minutes), so a Force Charge window that opened at 12:00 stayed on the previous mode until the next poll (observed ~3 minutes). The groups from the last successful scheduler read are now re-applied at each minute, with no extra API call. The REST poll still refreshes the group list.
+
 ## 1.0.21.3
 
 ### Fixed
