@@ -99,6 +99,11 @@ def _is_plausible(candidate: dict[str, Any], reference: dict[str, Any] | None) -
     return True
 
 
+# A real step (Force Charge at a schedule boundary) repeats. A one-frame
+# glitch does not. Accept the new level once it has held this many frames.
+_DIVERGE_ACCEPT_AFTER = 3
+
+
 def map_ws_to_coordinator(ws_msg: dict[str, Any]) -> dict[str, Any]:
     """Map a WebSocket message to coordinator variable names.
 
@@ -314,6 +319,19 @@ class FoxESSRealtimeWS:
         self._no_reconnect = False
         self._last_useful_data: float = asyncio.get_event_loop().time()
         self._last_accepted: dict[str, Any] | None = None
+        # Repeated frames that fail the >10x check against _last_accepted.
+        # Promoted to the new baseline after _DIVERGE_ACCEPT_AFTER in a row.
+        self._pending_diverged: dict[str, Any] | None = None
+        self._pending_diverged_count: int = 0
+        # While this loop-clock deadline is in the future, skip the >10x
+        # check. Set when a work-mode or schedule write is about to step
+        # the power on purpose.
+        self.relax_plausibility_until: float = 0.0
+
+    def relax_plausibility(self, seconds: float = 150.0) -> None:
+        """Skip the >10x check for *seconds* (call after a work-mode change)."""
+        self.relax_plausibility_until = asyncio.get_event_loop().time() + seconds
+        self._last_accepted = None
 
     @property
     def is_connected(self) -> bool:
@@ -366,6 +384,8 @@ class FoxESSRealtimeWS:
         )
         await self._ws.send_str("getdata")
         self._last_accepted = None
+        self._pending_diverged = None
+        self._pending_diverged_count = 0
         self._logged_sn_mismatch = False
         self._connected = True
         self._last_useful_data = asyncio.get_event_loop().time()
@@ -460,8 +480,28 @@ class FoxESSRealtimeWS:
 
             mapped = map_ws_to_coordinator(data)
             if mapped:
-                if not _is_plausible(mapped, self._last_accepted):
-                    continue
+                now_t = asyncio.get_event_loop().time()
+                if now_t < self.relax_plausibility_until:
+                    ok = True
+                else:
+                    ok = _is_plausible(mapped, self._last_accepted)
+                if not ok:
+                    if self._pending_diverged is not None and _is_plausible(
+                        mapped, self._pending_diverged
+                    ):
+                        self._pending_diverged_count += 1
+                    else:
+                        self._pending_diverged_count = 1
+                    self._pending_diverged = mapped
+                    if self._pending_diverged_count < _DIVERGE_ACCEPT_AFTER:
+                        continue
+                    _LOGGER.info(
+                        "WS diverged value repeated %d times — "
+                        "accepting as real change",
+                        self._pending_diverged_count,
+                    )
+                self._pending_diverged = None
+                self._pending_diverged_count = 0
                 self._last_accepted = mapped
                 self._last_useful_data = asyncio.get_event_loop().time()
                 try:

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
-from custom_components.foxess_control.const import POLLED_VARIABLES
+from custom_components.foxess_control.const import DOMAIN, POLLED_VARIABLES
 from custom_components.foxess_control.coordinator import FoxESSDataCoordinator
 from custom_components.foxess_control.domain_data import (
     FoxESSControlData,
@@ -170,6 +170,8 @@ class TestWorkMode:
         inv.work_mode_at.side_effect = _at
         coord = _make_coordinator(inverter=inv)
         coord.data = {"_work_mode": "SelfUse", "SoC": 48.0, "_data_source": "ws"}
+        ws = MagicMock()
+        coord.hass.data[DOMAIN] = MagicMock(realtime_ws=ws)
         listeners = MagicMock()
 
         with patch.object(coord, "async_update_listeners", listeners):
@@ -180,10 +182,30 @@ class TestWorkMode:
             inv.get_current_mode.assert_not_called()
             inv.get_schedule.assert_not_called()
             listeners.assert_called_once()
+            ws.relax_plausibility.assert_called_once()
 
             listeners.reset_mock()
+            ws.relax_plausibility.reset_mock()
             coord._on_work_mode_minute(datetime.datetime(2026, 11, 30, 12, 1, 0))
             listeners.assert_not_called()
+            ws.relax_plausibility.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_rest_poll_relaxes_ws_when_work_mode_changes(self) -> None:
+        inv = MagicMock(spec=Inverter)
+        inv.get_real_time.return_value = {"SoC": 40.0}
+        inv.get_current_mode.return_value = WorkMode.FORCE_CHARGE
+        coord = _make_coordinator(inverter=inv)
+        ws = MagicMock()
+        domain = MagicMock(realtime_ws=ws)
+        domain.web_session = None
+        coord.hass.data[DOMAIN] = domain
+        coord.data = {"_work_mode": "SelfUse", "SoC": 40.0}
+
+        result = await coord._async_update_data()
+
+        assert result["_work_mode"] == "ForceCharge"
+        ws.relax_plausibility.assert_called_once()
 
 
 class TestInjectRealtimeData:

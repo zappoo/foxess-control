@@ -49,6 +49,19 @@ def _cfg(hass: HomeAssistant) -> Any:
 _ADDITIONAL_PV_MISSING_LIMIT = 3
 
 
+def relax_ws_plausibility(hass: HomeAssistant) -> None:
+    """Let the live WebSocket accept a power step after a mode change.
+
+    No-op when the socket is down. The >10x filter otherwise holds the
+    last pre-change sample and drops the real step for minutes.
+    """
+    domain_data = hass.data.get(DOMAIN)
+    ws = getattr(domain_data, "realtime_ws", None)
+    relax = getattr(ws, "relax_plausibility", None)
+    if callable(relax):
+        relax()
+
+
 def _coerce_kw(value: Any) -> float:
     """Coerce a polled value to float kW; missing/non-numeric -> 0.0.
 
@@ -288,6 +301,7 @@ class FoxESSDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 min_soc_on_grid,
             )
             domain_data.pending_override_cleanup = None
+            relax_ws_plausibility(self.hass)
             _LOGGER.info("Pending override cleanup succeeded: removed %s", mode.value)
         except Exception:
             _LOGGER.warning(
@@ -435,6 +449,7 @@ class FoxESSDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _dd_obj.smart_discharge_state is not None,
             )
 
+        previous_mode = None if self.data is None else self.data.get("_work_mode")
         try:
             data: dict[str, Any] = await self.hass.async_add_executor_job(
                 self._fetch_all
@@ -459,6 +474,9 @@ class FoxESSDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._record_rest_poll_error(err, severity="warning")
                 return dict(self.data)
             raise UpdateFailed(f"Error fetching FoxESS data: {err}") from err
+
+        if self.data is not None and previous_mode != data.get("_work_mode"):
+            relax_ws_plausibility(self.hass)
 
         # Retry pending override cleanup from a previous failed session abort.
         # Stored by listeners when adapter.remove_override() fails (e.g. DNS
@@ -619,6 +637,7 @@ class FoxESSDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         value = mode.value if mode is not None else None
         if self.data.get("_work_mode") == value:
             return
+        relax_ws_plausibility(self.hass)
         merged = dict(self.data)
         merged["_work_mode"] = value
         self.data = merged

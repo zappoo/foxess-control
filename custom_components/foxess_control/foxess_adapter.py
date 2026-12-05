@@ -49,6 +49,13 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def _relax_ws_after_mode_write(hass: HomeAssistant) -> None:
+    """Open the WebSocket step window after a schedule or mode write."""
+    from .coordinator import relax_ws_plausibility
+
+    relax_ws_plausibility(hass)
+
 # ---------------------------------------------------------------------------
 # Schedule utility functions (moved from __init__.py)
 # ---------------------------------------------------------------------------
@@ -460,6 +467,7 @@ class FoxESSCloudAdapter:
                     g["endMinute"] = safe_end.minute
                     break
             await hass.async_add_executor_job(self._inverter.set_schedule, self._groups)
+            _relax_ws_after_mode_write(hass)
             return
 
         # Slow path: build from scratch (initial call or post-recovery)
@@ -495,6 +503,7 @@ class FoxESSCloudAdapter:
             raise
         self._groups = groups
         await hass.async_add_executor_job(self._inverter.set_schedule, groups)
+        _relax_ws_after_mode_write(hass)
 
     async def remove_override(
         self,
@@ -509,6 +518,7 @@ class FoxESSCloudAdapter:
             self._min_soc_on_grid,
         )
         self._groups = []
+        _relax_ws_after_mode_write(hass)
 
     async def set_export_limit_w(
         self,
@@ -918,6 +928,8 @@ class FoxESSEntityAdapter:
                     severity="error",
                 )
                 raise
+
+        _relax_ws_after_mode_write(hass)
 
     async def remove_override(
         self,
