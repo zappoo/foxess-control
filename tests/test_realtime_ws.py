@@ -609,6 +609,128 @@ class TestWsPlausibilityFilter:
 
         assert on_data.call_count == 1
 
+    @staticmethod
+    def _charge_msg(
+        charge_w: float, grid_w: float, load_w: float = 500
+    ) -> aiohttp.WSMessage:
+        """A charging frame. Powers are watts, as the cloud sends them."""
+        import json
+
+        return aiohttp.WSMessage(
+            type=aiohttp.WSMsgType.TEXT,
+            data=json.dumps(
+                {
+                    "errno": 0,
+                    "result": {
+                        "node": {
+                            "solar": {"power": {"value": "0"}},
+                            "grid": {
+                                "power": {"value": str(grid_w)},
+                                "gridStatus": 3,
+                            },
+                            "bat": {
+                                "power": {"value": str(charge_w)},
+                                "soc": 40,
+                                "charge": 1,
+                            },
+                            "load": {"power": {"value": str(load_w)}},
+                        },
+                        "timeDiff": 5,
+                    },
+                }
+            ),
+            extra=None,
+        )
+
+    async def _drive(
+        self, ws: FoxESSRealtimeWS, messages: list[aiohttp.WSMessage]
+    ) -> None:
+        mock_ws = AsyncMock()
+        mock_ws.receive = AsyncMock(
+            side_effect=[
+                *messages,
+                aiohttp.WSMessage(type=aiohttp.WSMsgType.CLOSED, data=None, extra=None),
+            ]
+        )
+        mock_ws.closed = True
+        ws._ws = mock_ws
+        ws._connected = True
+        ws._stop_event.clear()
+
+        with patch.object(
+            ws, "_try_reconnect", new_callable=AsyncMock
+        ) as mock_reconnect:
+
+            async def _fail_reconnect() -> None:
+                ws._connected = False
+
+            mock_reconnect.side_effect = _fail_reconnect
+            await ws._listen_loop()
+
+    @pytest.mark.asyncio
+    async def test_single_charge_step_is_dropped(self) -> None:
+        """One 0.56 kW -> 11 kW frame is still a spike and is not forwarded."""
+        on_data = AsyncMock()
+        web_session = AsyncMock()
+        ws = FoxESSRealtimeWS("plant1", web_session, on_data, MagicMock())
+        await self._drive(
+            ws,
+            [
+                self._charge_msg(560, 1060),
+                self._charge_msg(11000, 10300),
+                self._charge_msg(560, 1060),
+            ],
+        )
+        charges = [call.args[0]["batChargePower"] for call in on_data.call_args_list]
+        assert charges == pytest.approx([0.56, 0.56])
+
+    @pytest.mark.asyncio
+    async def test_three_consistent_charge_steps_are_accepted(self) -> None:
+        """A real Force Charge step repeated three times becomes the baseline.
+
+        Live 2026-12-05 12:00 Sydney: 0.56 kW -> 11 kW was dropped for
+        ~6 minutes because every new frame was still compared with the
+        pre-jump value.
+        """
+        on_data = AsyncMock()
+        web_session = AsyncMock()
+        ws = FoxESSRealtimeWS("plant1", web_session, on_data, MagicMock())
+        await self._drive(
+            ws,
+            [
+                self._charge_msg(560, 1060),
+                self._charge_msg(11000, 10300),
+                self._charge_msg(11000, 10300),
+                self._charge_msg(11000, 10300),
+            ],
+        )
+        charges = [call.args[0]["batChargePower"] for call in on_data.call_args_list]
+        assert charges == pytest.approx([0.56, 11.0])
+
+    @pytest.mark.asyncio
+    async def test_relax_window_accepts_charge_step_immediately(self) -> None:
+        """After a work-mode change the next step is forwarded at once."""
+        web_session = AsyncMock()
+        seen: list[float] = []
+
+        ws = FoxESSRealtimeWS("plant1", web_session, AsyncMock(), MagicMock())
+
+        async def _on_data(mapped: dict[str, float]) -> None:
+            seen.append(mapped["batChargePower"])
+            if len(seen) == 1:
+                ws.relax_plausibility()
+
+        ws._on_data = _on_data
+        await self._drive(
+            ws,
+            [
+                self._charge_msg(560, 1060),
+                self._charge_msg(560, 1060),
+                self._charge_msg(11000, 10300),
+            ],
+        )
+        assert seen == pytest.approx([0.56, 0.56, 11.0])
+
     @pytest.mark.asyncio
     async def test_reconnect_resets_reference(self) -> None:
         """After reconnect, _last_accepted is reset so first message is accepted."""
@@ -888,3 +1010,47 @@ class TestDeviceSerialFilter:
             await ws._listen_loop()
 
         assert on_data.call_count == 2
+
+
+class TestScheduleWriteRelaxesWs:
+    """A schedule write must open the step window on the live socket."""
+
+    @pytest.mark.asyncio
+    async def test_apply_mode_relaxes_connected_ws(self) -> None:
+        import datetime
+
+        from custom_components.foxess_control.const import DOMAIN
+        from custom_components.foxess_control.foxess.inverter import WorkMode
+        from custom_components.foxess_control.foxess_adapter import FoxESSCloudAdapter
+
+        hass = MagicMock()
+        ws = MagicMock()
+        hass.data = {DOMAIN: MagicMock(realtime_ws=ws)}
+        hass.async_add_executor_job = AsyncMock(side_effect=lambda fn, *a: fn(*a))
+        adapter = FoxESSCloudAdapter(
+            hass,
+            MagicMock(),
+            10,
+            10,
+            datetime.datetime(2026, 12, 5, 12, 0),
+            datetime.datetime(2026, 12, 5, 14, 0),
+        )
+        adapter.set_groups(
+            [
+                {
+                    "enable": 1,
+                    "startHour": 12,
+                    "startMinute": 0,
+                    "endHour": 14,
+                    "endMinute": 0,
+                    "workMode": "ForceCharge",
+                    "minSocOnGrid": 10,
+                    "fdSoc": 100,
+                    "fdPwr": 560,
+                }
+            ]
+        )
+
+        await adapter.apply_mode(hass, WorkMode.FORCE_CHARGE, 11000)
+
+        ws.relax_plausibility.assert_called_once_with()

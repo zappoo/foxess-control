@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.21.5
+
+### Fixed
+- **A real Force Charge step was dropped for minutes as a bad WebSocket frame.** On 5 Dec 2026 at 12:00 Sydney the Kiama KH10 entered Force Charge and battery charge went from 0.56 kW to 11 kW (grid import 0 to 10.3 kW). The realtime socket's >10× plausibility check logged `WS batChargePower diverges >10x` and kept comparing every new frame with the pre-jump sample, so charge, import and the other live sensors stayed frozen for about six minutes. A single spike is still dropped. The same step repeated for three frames is accepted as the new level. A work-mode change (the minute schedule check, a REST poll that sees a new mode, or a schedule/mode write from this integration) opens a 150-second window that accepts the step immediately.
+
 ## 1.0.21.4
 
 ### Fixed
