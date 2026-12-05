@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.0.21.5
+
+### Fixed
+- **A real Force Charge step was dropped for minutes as a bad WebSocket frame.** On 5 Dec 2026 at 12:00 Sydney the Kiama KH10 entered Force Charge and battery charge went from 0.56 kW to 11 kW (grid import 0 to 10.3 kW). The realtime socket's >10× plausibility check logged `WS batChargePower diverges >10x` and kept comparing every new frame with the pre-jump sample, so charge, import and the other live sensors stayed frozen for about six minutes. A single spike is still dropped. The same step repeated for three frames is accepted as the new level. A work-mode change (the minute schedule check, a REST poll that sees a new mode, or a schedule/mode write from this integration) opens a 150-second window that accepts the step immediately.
+
+## 1.0.21.4
+
+### Fixed
+- **Work mode lagged the schedule by minutes while the WebSocket was live.** `sensor` work mode is not in the FoxESS realtime frames (they carry power, SoC, and grid status only). It is computed from the scheduler groups, and that read ran only on the REST poll (default 5 minutes), so a Force Charge window that opened at 12:00 stayed on the previous mode until the next poll (observed ~3 minutes). The groups from the last successful scheduler read are now re-applied at each minute, with no extra API call. The REST poll still refreshes the group list.
+
+## 1.0.21.3
+
+### Fixed
+- **Options submit failed with "not a valid option" on every field** after the blank foxess_modbus mapping change. Two mistakes sent the options payload into the mapping schema. `ConfigEntry.data` is a `MappingProxyType`, so the serial check never saw the configured inverter and any foxess_modbus entry (including another site's) opened the mapping step. The blank-field check was a plain function, which Home Assistant cannot serialize as a form; the options screen stayed up while the flow had already moved to that schema, and the next submit rejected `min_soc_on_grid`, `polling_interval`, `ws_mode`, and the rest as unknown keys. The serial is read from any mapping, a cleared entity field is still an entity selector (so the mapping form can be shown), and a non-matching foxess_modbus install saves the options and stays on the cloud API. The minimum SoC field also accepts the slider's float.
+
+## 1.0.21.2
+
+### Fixed
+- **foxess_modbus entity mapping rejected every cleared field** (upstream [#33](https://github.com/nicois/foxess-control/issues/33)). After the web-credentials step, a Home Assistant that also has foxess_modbus installed showed "foxess_modbus Entity Mapping" and told you to clear the fields to stay on the cloud API. Submitting those blanks failed on every selector with "Entity is neither a valid entity ID nor a valid UUID", because each optional field defaulted to `""` and the entity selector validates that string. Detected entities are now a suggested value, not a default, and a submitted `""` or `None` is accepted as "no entity". A foxess_modbus device whose serial does not match the configured inverter is not pre-filled; when nothing matches and the entry is not already in entity mode, the mapping step is skipped and the cloud API is kept.
+
+## 1.0.21.1
+
+Patch on v1.0.21 for a FoxESS account that can see more than one plant.
+Deliberately not based on v1.0.22: that release's startup schedule
+reconcile deletes user schedule groups (upstream issue #47).
+
+### Fixed
+- **WebSocket subscribed to the wrong plant when the API key can see more than one station** (upstream [#51](https://github.com/nicois/foxess-control/issues/51)). `Inverter.get_plant_id()` took `plants[0]` from `/op/v0/plant/list` and never checked which station contains the configured inverter serial, so the real-time feed — and BMS battery-id discovery, which uses the same plant id — streamed the other site. After the socket connected, solar, house load, charge power and SoC matched the other plant while REST (`data_freshness=api`) had been correct. A single-plant account still uses that only plant and does not make extra API calls. A multi-plant account resolves the station from `/op/v0/device/list` (`deviceSN` + `stationID`), then `/op/v0/device/detail`, then each plant's `/op/v0/plant/detail` module list. If nothing contains the serial, an error is logged and the WebSocket is not opened against `plants[0]` (REST polling continues). Frames that carry a device serial are discarded when it is not the configured inverter.
+
 ## 1.0.21
 
 Consolidates the 1.0.21-beta.1 … beta.4 pre-releases. Headline: a series of

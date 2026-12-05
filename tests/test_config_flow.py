@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import requests
+import voluptuous_serialize
+from homeassistant.helpers import config_validation as cv
 
 from custom_components.foxess_control.config_flow import (
     FoxessControlConfigFlow,
@@ -18,7 +21,9 @@ from custom_components.foxess_control.const import (
     CONF_BATTERY_CAPACITY_KWH,
     CONF_CHARGE_POWER_ENTITY,
     CONF_DEVICE_SERIAL,
+    CONF_DISCHARGE_POWER_ENTITY,
     CONF_MIN_POWER_CHANGE,
+    CONF_MIN_SOC_ENTITY,
     CONF_MIN_SOC_ON_GRID,
     CONF_SOC_ENTITY,
     CONF_WEB_PASSWORD,
@@ -26,6 +31,20 @@ from custom_components.foxess_control.const import (
     CONF_WORK_MODE_ENTITY,
 )
 from custom_components.foxess_control.foxess.client import FoxESSApiError
+
+# Values from the options screen: slider float, the numeric defaults, and ws_mode.
+_OPTIONS_SUBMIT = {
+    "min_soc_on_grid": 15.0,
+    "battery_capacity_kwh": 0,
+    "min_power_change": 500,
+    "api_min_soc": 11,
+    "polling_interval": 300,
+    "bms_polling_interval": 300,
+    "charge_headroom": 10,
+    "grid_export_limit": 5000,
+    "additional_pv_power_variable": "",
+    "ws_mode": "auto",
+}
 
 
 def _make_hass() -> MagicMock:
@@ -152,10 +171,12 @@ class TestConfigFlow:
 def _make_options_flow(
     options: dict[str, object] | None = None,
     has_modbus: bool = False,
+    data: dict[str, object] | MappingProxyType[str, object] | None = None,
 ) -> FoxessControlOptionsFlow:
     """Create an options flow with mocked hass."""
     config_entry = MagicMock()
     config_entry.options = options or {}
+    config_entry.data = {} if data is None else data
 
     hass = MagicMock()
     hass.config_entries.async_entries = MagicMock(
@@ -291,6 +312,179 @@ class TestOptionsFlow:
         data = flow.async_create_entry.call_args.kwargs["data"]
         assert data[CONF_MIN_SOC_ON_GRID] == 20
         assert data[CONF_WORK_MODE_ENTITY] == "select.foxess_work_mode"
+
+    @pytest.mark.asyncio
+    async def test_other_inverter_modbus_skips_mapping(self) -> None:
+        """A foxess_modbus install for a different serial must not block cloud."""
+        flow = _make_options_flow(
+            {CONF_MIN_SOC_ON_GRID: 20},
+            has_modbus=True,
+            data={CONF_DEVICE_SERIAL: "KH10SERIAL"},
+        )
+        flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+        flow.async_show_form = MagicMock(return_value={"type": "form"})
+
+        with patch(
+            "custom_components.foxess_control.config_flow._detect_foxess_modbus_entities",
+            return_value={},
+        ):
+            await flow.async_step_init({CONF_MIN_SOC_ON_GRID: 25})
+
+        flow.async_show_form.assert_not_called()
+        saved = flow.async_create_entry.call_args.kwargs["data"]
+        assert saved[CONF_MIN_SOC_ON_GRID] == 25
+        assert CONF_WORK_MODE_ENTITY not in saved
+
+    @pytest.mark.asyncio
+    async def test_matching_modbus_still_shows_mapping(self) -> None:
+        flow = _make_options_flow(
+            {},
+            has_modbus=True,
+            data={CONF_DEVICE_SERIAL: "KH10SERIAL"},
+        )
+        flow.async_show_form = MagicMock(return_value={"type": "form"})
+
+        with patch(
+            "custom_components.foxess_control.config_flow._detect_foxess_modbus_entities",
+            return_value={CONF_WORK_MODE_ENTITY: "select.kh10_work_mode"},
+        ):
+            await flow.async_step_init({CONF_MIN_SOC_ON_GRID: 25})
+
+        flow.async_show_form.assert_called_once()
+        assert flow.async_show_form.call_args.kwargs["step_id"] == "modbus"
+
+    @pytest.mark.asyncio
+    async def test_existing_entity_mode_keeps_mapping_step(self) -> None:
+        """An entry already in entity mode can still edit mappings."""
+        flow = _make_options_flow(
+            {CONF_WORK_MODE_ENTITY: "select.saved"},
+            has_modbus=True,
+            data={CONF_DEVICE_SERIAL: "KH10SERIAL"},
+        )
+        flow.async_show_form = MagicMock(return_value={"type": "form"})
+
+        with patch(
+            "custom_components.foxess_control.config_flow._detect_foxess_modbus_entities",
+            return_value={},
+        ):
+            await flow.async_step_init({CONF_MIN_SOC_ON_GRID: 25})
+
+        assert flow.async_show_form.call_args.kwargs["step_id"] == "modbus"
+
+    @pytest.mark.asyncio
+    async def test_modbus_step_drops_blank_entities(self) -> None:
+        flow = _make_options_flow({}, has_modbus=True)
+        flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+        flow._init_data = {CONF_MIN_SOC_ON_GRID: 20}
+
+        await flow.async_step_modbus(
+            {
+                CONF_WORK_MODE_ENTITY: "",
+                CONF_CHARGE_POWER_ENTITY: None,
+                CONF_MIN_SOC_ENTITY: "   ",
+            }
+        )
+
+        saved = flow.async_create_entry.call_args.kwargs["data"]
+        assert saved[CONF_MIN_SOC_ON_GRID] == 20
+        assert CONF_WORK_MODE_ENTITY not in saved
+        assert CONF_CHARGE_POWER_ENTITY not in saved
+        assert CONF_MIN_SOC_ENTITY not in saved
+
+
+def _cloud_entry_data(serial: str = "KH10SERIAL") -> MappingProxyType[str, str]:
+    """Entry data the way Home Assistant stores it (not a plain dict)."""
+    return MappingProxyType(
+        {CONF_DEVICE_SERIAL: serial, CONF_WEB_USERNAME: "owner@example.com"}
+    )
+
+
+async def _options_schema(flow: FoxessControlOptionsFlow) -> Any:
+    """Open the options form and return the schema HA validates on submit."""
+    flow.async_show_form = MagicMock(return_value={"type": "form", "step_id": "init"})
+    await flow.async_step_init(None)
+    return flow.async_show_form.call_args.kwargs["data_schema"]
+
+
+class TestOptionsFormSubmit:
+    """Submit the main options form the way the UI does, schema first."""
+
+    @pytest.mark.asyncio
+    async def test_defaults_save_when_no_modbus(self) -> None:
+        flow = _make_options_flow({}, data=_cloud_entry_data())
+        schema = await _options_schema(flow)
+        submitted = schema(dict(_OPTIONS_SUBMIT))
+        flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+
+        await flow.async_step_init(submitted)
+
+        saved = flow.async_create_entry.call_args.kwargs["data"]
+        assert saved["min_soc_on_grid"] == 15
+        assert saved["battery_capacity_kwh"] == 0
+        assert saved["min_power_change"] == 500
+        assert saved["api_min_soc"] == 11
+        assert saved["polling_interval"] == 300
+        assert saved["bms_polling_interval"] == 300
+        assert saved["charge_headroom"] == 10
+        assert saved["grid_export_limit"] == 5000
+        assert saved["ws_mode"] == "auto"
+        assert CONF_WORK_MODE_ENTITY not in saved
+
+    @pytest.mark.asyncio
+    async def test_defaults_save_when_other_site_modbus_present(self) -> None:
+        """A second site's foxess_modbus must not capture the options submit."""
+        flow = _make_options_flow({}, has_modbus=True, data=_cloud_entry_data())
+        schema = await _options_schema(flow)
+        submitted = schema(dict(_OPTIONS_SUBMIT))
+        flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+        flow.async_show_form = MagicMock(return_value={"type": "form"})
+
+        with patch(
+            "custom_components.foxess_control.config_flow._detect_foxess_modbus_entities",
+            return_value={},
+        ):
+            await flow.async_step_init(submitted)
+
+        flow.async_show_form.assert_not_called()
+        saved = flow.async_create_entry.call_args.kwargs["data"]
+        assert saved["polling_interval"] == 300
+        assert saved["ws_mode"] == "auto"
+        assert CONF_WORK_MODE_ENTITY not in saved
+
+    @pytest.mark.asyncio
+    async def test_defaults_then_blank_mapping_when_modbus_matches(self) -> None:
+        flow = _make_options_flow({}, has_modbus=True, data=_cloud_entry_data())
+        schema = await _options_schema(flow)
+        submitted = schema(dict(_OPTIONS_SUBMIT))
+        flow.async_show_form = MagicMock(return_value={"type": "form"})
+
+        with patch(
+            "custom_components.foxess_control.config_flow._detect_foxess_modbus_entities",
+            return_value={CONF_WORK_MODE_ENTITY: "select.kh10_work_mode"},
+        ):
+            await flow.async_step_init(submitted)
+
+        assert flow.async_show_form.call_args.kwargs["step_id"] == "modbus"
+        mapping_schema = flow.async_show_form.call_args.kwargs["data_schema"]
+        # Must serialize; a plain function validator aborts the step and the
+        # next submit is checked against this schema ("not a valid option").
+        serialized = voluptuous_serialize.convert(
+            mapping_schema, custom_serializer=cv.custom_serializer
+        )
+        assert isinstance(serialized, list)
+        assert any(
+            isinstance(field, dict) and field.get("name") == CONF_WORK_MODE_ENTITY
+            for field in serialized
+        )
+        blanks = mapping_schema(
+            {CONF_WORK_MODE_ENTITY: "", CONF_CHARGE_POWER_ENTITY: None}
+        )
+        flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+        await flow.async_step_modbus(blanks)
+        saved = flow.async_create_entry.call_args.kwargs["data"]
+        assert saved["min_soc_on_grid"] == 15
+        assert saved["ws_mode"] == "auto"
+        assert CONF_WORK_MODE_ENTITY not in saved
 
 
 class TestReconfigureFlow:
@@ -538,17 +732,48 @@ class TestSchemaBuildersNoEntry:
         )
 
         schema = entity_mapping_schema(None, {CONF_WORK_MODE_ENTITY: "select.wm"})
-        # Read declared defaults directly from the schema markers. We cannot call
-        # schema({}) here because the other entity fields default to "" and the
-        # EntitySelector validator rejects empty strings (this is true for any
-        # empty-options entry, not specific to config_entry=None). The intent is
-        # to verify the detected work-mode value flows through as the default.
-        defaults = {
-            str(key): key.default()
+        # A detected entity is a suggested value, not a default. A default of
+        # "" is submitted and rejected by EntitySelector.
+        suggested = {
+            str(key): (key.description or {}).get("suggested_value")
             for key in schema.schema
-            if getattr(key, "default", None) is not None
         }
-        assert defaults[CONF_WORK_MODE_ENTITY] == "select.wm"
+        assert suggested[CONF_WORK_MODE_ENTITY] == "select.wm"
+
+    def test_entity_mapping_schema_accepts_all_fields_empty(self) -> None:
+        """Blank entity selectors must submit.
+
+        Each field defaulted to ``""``, and EntitySelector rejects that
+        ("Entity is neither a valid entity ID nor a valid UUID"), so a
+        cloud entry could not save options with the mapping fields cleared.
+        """
+        from custom_components.foxess_control.smart_battery.config_flow_base import (
+            entity_mapping_schema,
+        )
+
+        result = entity_mapping_schema(None, {})({})
+        assert CONF_WORK_MODE_ENTITY not in result
+        assert result.get(CONF_CHARGE_POWER_ENTITY) in (None, "")
+
+    def test_entity_mapping_schema_accepts_empty_string_and_none(self) -> None:
+        """Cleared selectors may be submitted as "" or None."""
+        from custom_components.foxess_control.smart_battery.config_flow_base import (
+            entity_mapping_schema,
+        )
+
+        schema = entity_mapping_schema(None, {})
+        result = schema(
+            {
+                CONF_WORK_MODE_ENTITY: "",
+                CONF_CHARGE_POWER_ENTITY: None,
+                CONF_DISCHARGE_POWER_ENTITY: "   ",
+                CONF_MIN_SOC_ENTITY: "number.min_soc",
+            }
+        )
+        assert result[CONF_WORK_MODE_ENTITY] in ("", None)
+        assert result[CONF_CHARGE_POWER_ENTITY] in ("", None)
+        assert result[CONF_DISCHARGE_POWER_ENTITY] in ("", None)
+        assert result[CONF_MIN_SOC_ENTITY] == "number.min_soc"
 
     def test_battery_options_schema_accepts_none_entry(self) -> None:
         from custom_components.foxess_control.smart_battery.config_flow_base import (
@@ -593,3 +818,148 @@ def test_additional_pv_schema_dict_defaults_to_current_value() -> None:
     # An empty submission should fill the default for the optional key.
     result = schema({})
     assert result.get(CONF_ADDITIONAL_PV_POWER_VARIABLE) == "meterPower2"
+
+
+def _modbus_world(
+    entities_by_entry: dict[str, list[SimpleNamespace]],
+    devices: dict[str, SimpleNamespace],
+) -> tuple[MagicMock, Any, Any, Any]:
+    """Hass plus the registry patches detect_entities consults."""
+    hass = MagicMock()
+    hass.config_entries.async_entries.return_value = [
+        SimpleNamespace(entry_id=entry_id) for entry_id in entities_by_entry
+    ]
+    registry = MagicMock()
+
+    def _entries(_registry: object, entry_id: str) -> list[SimpleNamespace]:
+        return entities_by_entry[entry_id]
+
+    devreg = MagicMock()
+    devreg.async_get.side_effect = devices.get
+    return hass, registry, _entries, devreg
+
+
+def test_detect_keeps_only_the_configured_serial() -> None:
+    """Another site's foxess_modbus device is not pre-filled."""
+    other = SimpleNamespace(
+        original_name="Work Mode",
+        entity_id="select.other_work_mode",
+        unique_id="foxess_modbus_other_work_mode",
+        device_id="dev-other",
+    )
+    other_charge = SimpleNamespace(
+        original_name="Force Charge Power",
+        entity_id="number.other_charge",
+        unique_id="foxess_modbus_other_charge",
+        device_id="dev-other",
+    )
+    ours = SimpleNamespace(
+        original_name="Work Mode",
+        entity_id="select.kh10_work_mode",
+        unique_id="foxess_modbus_kh10_work_mode",
+        device_id="dev-ours",
+    )
+    devices = {
+        "dev-other": SimpleNamespace(
+            serial_number="H3PRO999",
+            name="Other site",
+            name_by_user=None,
+            identifiers=set(),
+        ),
+        "dev-ours": SimpleNamespace(
+            serial_number="KH10SERIAL",
+            name="Home",
+            name_by_user=None,
+            identifiers=set(),
+        ),
+    }
+    hass, registry, entries, devreg = _modbus_world(
+        {"entry-other": [other, other_charge], "entry-ours": [ours]},
+        devices,
+    )
+    with (
+        patch(
+            "custom_components.foxess_control.smart_battery.config_flow_base.er.async_get",
+            return_value=registry,
+        ),
+        patch(
+            "custom_components.foxess_control.smart_battery.config_flow_base.er.async_entries_for_config_entry",
+            side_effect=entries,
+        ),
+        patch(
+            "custom_components.foxess_control.config_flow.dr.async_get",
+            return_value=devreg,
+        ),
+    ):
+        detected = _detect_foxess_modbus_entities(hass, "kh10serial")
+    assert detected == {CONF_WORK_MODE_ENTITY: "select.kh10_work_mode"}
+
+
+def test_detect_matches_serial_in_entity_id_without_device_serial() -> None:
+    """A friendly-name prefix that is the serial still counts as a match."""
+    entity = SimpleNamespace(
+        original_name="Work Mode",
+        entity_id="select.kh10serial_work_mode",
+        unique_id="foxess_modbus_kh10serial_work_mode",
+        device_id="dev-1",
+    )
+    devices = {
+        "dev-1": SimpleNamespace(
+            serial_number=None,
+            name="FoxESS - Modbus",
+            name_by_user=None,
+            identifiers={("foxess_modbus", "KH", "TCP", "kh10serial")},
+        ),
+    }
+    hass, registry, entries, devreg = _modbus_world({"entry-1": [entity]}, devices)
+    with (
+        patch(
+            "custom_components.foxess_control.smart_battery.config_flow_base.er.async_get",
+            return_value=registry,
+        ),
+        patch(
+            "custom_components.foxess_control.smart_battery.config_flow_base.er.async_entries_for_config_entry",
+            side_effect=entries,
+        ),
+        patch(
+            "custom_components.foxess_control.config_flow.dr.async_get",
+            return_value=devreg,
+        ),
+    ):
+        detected = _detect_foxess_modbus_entities(hass, "KH10SERIAL")
+    assert detected[CONF_WORK_MODE_ENTITY] == "select.kh10serial_work_mode"
+
+
+def test_detect_excludes_entity_with_no_serial_when_one_is_configured() -> None:
+    """No serial on the device and none in its identity: do not pre-fill it."""
+    entity = SimpleNamespace(
+        original_name="Min SoC",
+        entity_id="number.foxess_min_soc",
+        unique_id="foxess_modbus_min_soc",
+        device_id="dev-1",
+    )
+    devices = {
+        "dev-1": SimpleNamespace(
+            serial_number=None,
+            name="FoxESS - Modbus",
+            name_by_user=None,
+            identifiers={("foxess_modbus", "H3", "TCP", "shed")},
+        ),
+    }
+    hass, registry, entries, devreg = _modbus_world({"entry-1": [entity]}, devices)
+    with (
+        patch(
+            "custom_components.foxess_control.smart_battery.config_flow_base.er.async_get",
+            return_value=registry,
+        ),
+        patch(
+            "custom_components.foxess_control.smart_battery.config_flow_base.er.async_entries_for_config_entry",
+            side_effect=entries,
+        ),
+        patch(
+            "custom_components.foxess_control.config_flow.dr.async_get",
+            return_value=devreg,
+        ),
+    ):
+        detected = _detect_foxess_modbus_entities(hass, "KH10SERIAL")
+    assert detected == {}

@@ -99,6 +99,11 @@ def _is_plausible(candidate: dict[str, Any], reference: dict[str, Any] | None) -
     return True
 
 
+# A real step (Force Charge at a schedule boundary) repeats. A one-frame
+# glitch does not. Accept the new level once it has held this many frames.
+_DIVERGE_ACCEPT_AFTER = 3
+
+
 def map_ws_to_coordinator(ws_msg: dict[str, Any]) -> dict[str, Any]:
     """Map a WebSocket message to coordinator variable names.
 
@@ -202,6 +207,52 @@ def map_ws_to_coordinator(ws_msg: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def ws_frame_device_sns(ws_msg: dict[str, Any]) -> list[str]:
+    """Return inverter serials carried on a WebSocket frame, if any.
+
+    Battery serials (``batSn``) are not inverter serials and are ignored.
+    Frames that do not name a device yield an empty list — callers must
+    keep those, because the cloud often omits the serial entirely.
+    """
+    result = ws_msg.get("result")
+    if not isinstance(result, dict):
+        return []
+    node = result.get("node")
+    device = node.get("device") if isinstance(node, dict) else None
+    raw = [
+        result.get("deviceSN"),
+        result.get("sn"),
+        node.get("deviceSN") if isinstance(node, dict) else None,
+        node.get("sn") if isinstance(node, dict) else None,
+        device.get("deviceSN") if isinstance(device, dict) else None,
+        device.get("sn") if isinstance(device, dict) else None,
+    ]
+    found: list[str] = []
+    for value in raw:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        serial = value.strip()
+        if serial not in found:
+            found.append(serial)
+    return found
+
+
+def ws_frame_matches_device(ws_msg: dict[str, Any], device_sn: str | None) -> bool:
+    """Return False only when the frame names a different inverter.
+
+    A missing serial, or no configured serial, is a match: the plant id
+    is what selects the stream, and this check is a backstop for frames
+    that happen to carry ``deviceSN`` / ``sn``.
+    """
+    if not device_sn or not device_sn.strip():
+        return True
+    serials = ws_frame_device_sns(ws_msg)
+    if not serials:
+        return True
+    wanted = device_sn.strip().upper()
+    return any(serial.upper() == wanted for serial in serials)
+
+
 # ---------------------------------------------------------------------------
 # WebSocket client
 # ---------------------------------------------------------------------------
@@ -225,11 +276,15 @@ class FoxESSRealtimeWS:
         on_disconnect: Callable[[], None],
         ws_url: str | None = None,
         should_reconnect: Callable[[], bool] | None = None,
+        device_sn: str | None = None,
     ) -> None:
         self._plant_id = plant_id
         self._web_session = web_session
         self._on_data = on_data
         self._on_disconnect = on_disconnect
+        stripped = device_sn.strip() if isinstance(device_sn, str) else ""
+        self._device_sn = stripped or None
+        self._logged_sn_mismatch = False
         # The single reconciliation predicate: "should the live WS
         # connection exist right now?".  Wired by the brand layer to
         # ``_should_start_realtime_ws(hass)`` — the SAME gate the start
@@ -264,6 +319,19 @@ class FoxESSRealtimeWS:
         self._no_reconnect = False
         self._last_useful_data: float = asyncio.get_event_loop().time()
         self._last_accepted: dict[str, Any] | None = None
+        # Repeated frames that fail the >10x check against _last_accepted.
+        # Promoted to the new baseline after _DIVERGE_ACCEPT_AFTER in a row.
+        self._pending_diverged: dict[str, Any] | None = None
+        self._pending_diverged_count: int = 0
+        # While this loop-clock deadline is in the future, skip the >10x
+        # check. Set when a work-mode or schedule write is about to step
+        # the power on purpose.
+        self.relax_plausibility_until: float = 0.0
+
+    def relax_plausibility(self, seconds: float = 150.0) -> None:
+        """Skip the >10x check for *seconds* (call after a work-mode change)."""
+        self.relax_plausibility_until = asyncio.get_event_loop().time() + seconds
+        self._last_accepted = None
 
     @property
     def is_connected(self) -> bool:
@@ -316,9 +384,19 @@ class FoxESSRealtimeWS:
         )
         await self._ws.send_str("getdata")
         self._last_accepted = None
+        self._pending_diverged = None
+        self._pending_diverged_count = 0
+        self._logged_sn_mismatch = False
         self._connected = True
         self._last_useful_data = asyncio.get_event_loop().time()
-        _LOGGER.info("FoxESS WebSocket connected (plant=%s)", self._plant_id)
+        if self._device_sn:
+            _LOGGER.info(
+                "FoxESS WebSocket connected (plant=%s, serial=%s)",
+                self._plant_id,
+                self._device_sn,
+            )
+        else:
+            _LOGGER.info("FoxESS WebSocket connected (plant=%s)", self._plant_id)
 
     async def _listen_loop(self) -> None:
         """Receive messages, reconnect on failure."""
@@ -371,6 +449,10 @@ class FoxESSRealtimeWS:
                 _LOGGER.debug("FoxESS WebSocket error message: %s", data.get("msg"))
                 continue
 
+            if not ws_frame_matches_device(data, self._device_sn):
+                self._note_serial_mismatch(data)
+                continue
+
             # Skip stale messages — timeDiff is seconds since the
             # inverter last reported.  The first message after connect is
             # typically 30-200+ seconds old; fresh updates have timeDiff ≈ 5.
@@ -398,8 +480,28 @@ class FoxESSRealtimeWS:
 
             mapped = map_ws_to_coordinator(data)
             if mapped:
-                if not _is_plausible(mapped, self._last_accepted):
-                    continue
+                now_t = asyncio.get_event_loop().time()
+                if now_t < self.relax_plausibility_until:
+                    ok = True
+                else:
+                    ok = _is_plausible(mapped, self._last_accepted)
+                if not ok:
+                    if self._pending_diverged is not None and _is_plausible(
+                        mapped, self._pending_diverged
+                    ):
+                        self._pending_diverged_count += 1
+                    else:
+                        self._pending_diverged_count = 1
+                    self._pending_diverged = mapped
+                    if self._pending_diverged_count < _DIVERGE_ACCEPT_AFTER:
+                        continue
+                    _LOGGER.info(
+                        "WS diverged value repeated %d times — "
+                        "accepting as real change",
+                        self._pending_diverged_count,
+                    )
+                self._pending_diverged = None
+                self._pending_diverged_count = 0
                 self._last_accepted = mapped
                 self._last_useful_data = asyncio.get_event_loop().time()
                 try:
@@ -410,6 +512,24 @@ class FoxESSRealtimeWS:
         # Loop exited — signal disconnection
         self._connected = False
         self._on_disconnect()
+
+    def _note_serial_mismatch(self, data: dict[str, Any]) -> None:
+        """Log a frame whose device serial is not the configured inverter."""
+        serials = ", ".join(ws_frame_device_sns(data)) or "?"
+        if self._logged_sn_mismatch:
+            _LOGGER.debug(
+                "FoxESS WebSocket: discarding frame for device SN %s (configured %s)",
+                serials,
+                self._device_sn,
+            )
+            return
+        self._logged_sn_mismatch = True
+        _LOGGER.warning(
+            "FoxESS WebSocket frame device SN %s does not match configured "
+            "inverter %s — discarding (further mismatches at debug)",
+            serials,
+            self._device_sn,
+        )
 
     def _reconnect_allowed(self) -> bool:
         """Return True if the reconnect loop may (re)establish the WS.

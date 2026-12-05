@@ -62,6 +62,8 @@ from .const import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
@@ -114,7 +116,7 @@ def battery_options_schema(
             vol.Optional(
                 CONF_MIN_SOC_ON_GRID,
                 default=opts.get(CONF_MIN_SOC_ON_GRID, DEFAULT_MIN_SOC_ON_GRID),
-            ): vol.All(int, vol.Range(min=0, max=100)),
+            ): vol.All(vol.Coerce(int), vol.Range(min=0, max=100)),
             vol.Optional(
                 CONF_BATTERY_CAPACITY_KWH,
                 default=opts.get(CONF_BATTERY_CAPACITY_KWH, 0.0),
@@ -221,67 +223,35 @@ def entity_mapping_schema(
     """
     opts = config_entry.options if config_entry is not None else {}
 
-    def _default(conf_key: str) -> str:
-        return opts.get(conf_key) or detected.get(conf_key, "")
+    def _entity_field(conf_key: str) -> vol.Optional:
+        # A suggested value, not a default. An empty default ("") is
+        # submitted and rejected by EntitySelector ("Entity is neither a
+        # valid entity ID nor a valid UUID"), so a form with any field
+        # left empty could never be saved (upstream issue #33).
+        current = opts.get(conf_key) or detected.get(conf_key)
+        if isinstance(current, str) and current.strip():
+            return vol.Optional(conf_key, description={"suggested_value": current})
+        return vol.Optional(conf_key)
 
-    select_selector = EntitySelector(EntitySelectorConfig(domain="select"))
-    number_selector = EntitySelector(EntitySelectorConfig(domain="number"))
-    sensor_selector = EntitySelector(EntitySelectorConfig(domain="sensor"))
+    select_selector = _BlankableEntitySelector(EntitySelectorConfig(domain="select"))
+    number_selector = _BlankableEntitySelector(EntitySelectorConfig(domain="number"))
+    sensor_selector = _BlankableEntitySelector(EntitySelectorConfig(domain="sensor"))
 
     return vol.Schema(
         {
-            vol.Optional(
-                CONF_WORK_MODE_ENTITY,
-                default=_default(CONF_WORK_MODE_ENTITY),
-            ): select_selector,
-            vol.Optional(
-                CONF_CHARGE_POWER_ENTITY,
-                default=_default(CONF_CHARGE_POWER_ENTITY),
-            ): number_selector,
-            vol.Optional(
-                CONF_DISCHARGE_POWER_ENTITY,
-                default=_default(CONF_DISCHARGE_POWER_ENTITY),
-            ): number_selector,
-            vol.Optional(
-                CONF_MIN_SOC_ENTITY,
-                default=_default(CONF_MIN_SOC_ENTITY),
-            ): number_selector,
-            vol.Optional(
-                CONF_SOC_ENTITY,
-                default=_default(CONF_SOC_ENTITY),
-            ): sensor_selector,
-            vol.Optional(
-                CONF_LOADS_POWER_ENTITY,
-                default=_default(CONF_LOADS_POWER_ENTITY),
-            ): sensor_selector,
-            vol.Optional(
-                CONF_PV_POWER_ENTITY,
-                default=_default(CONF_PV_POWER_ENTITY),
-            ): sensor_selector,
-            vol.Optional(
-                CONF_FEEDIN_ENERGY_ENTITY,
-                default=_default(CONF_FEEDIN_ENERGY_ENTITY),
-            ): sensor_selector,
-            vol.Optional(
-                CONF_BAT_CHARGE_POWER_ENTITY,
-                default=_default(CONF_BAT_CHARGE_POWER_ENTITY),
-            ): sensor_selector,
-            vol.Optional(
-                CONF_BAT_DISCHARGE_POWER_ENTITY,
-                default=_default(CONF_BAT_DISCHARGE_POWER_ENTITY),
-            ): sensor_selector,
-            vol.Optional(
-                CONF_GRID_CONSUMPTION_POWER_ENTITY,
-                default=_default(CONF_GRID_CONSUMPTION_POWER_ENTITY),
-            ): sensor_selector,
-            vol.Optional(
-                CONF_FEEDIN_POWER_ENTITY,
-                default=_default(CONF_FEEDIN_POWER_ENTITY),
-            ): sensor_selector,
-            vol.Optional(
-                CONF_EXPORT_LIMIT_ENTITY,
-                default=_default(CONF_EXPORT_LIMIT_ENTITY),
-            ): number_selector,
+            _entity_field(CONF_WORK_MODE_ENTITY): select_selector,
+            _entity_field(CONF_CHARGE_POWER_ENTITY): number_selector,
+            _entity_field(CONF_DISCHARGE_POWER_ENTITY): number_selector,
+            _entity_field(CONF_MIN_SOC_ENTITY): number_selector,
+            _entity_field(CONF_SOC_ENTITY): sensor_selector,
+            _entity_field(CONF_LOADS_POWER_ENTITY): sensor_selector,
+            _entity_field(CONF_PV_POWER_ENTITY): sensor_selector,
+            _entity_field(CONF_FEEDIN_ENERGY_ENTITY): sensor_selector,
+            _entity_field(CONF_BAT_CHARGE_POWER_ENTITY): sensor_selector,
+            _entity_field(CONF_BAT_DISCHARGE_POWER_ENTITY): sensor_selector,
+            _entity_field(CONF_GRID_CONSUMPTION_POWER_ENTITY): sensor_selector,
+            _entity_field(CONF_FEEDIN_POWER_ENTITY): sensor_selector,
+            _entity_field(CONF_EXPORT_LIMIT_ENTITY): number_selector,
             vol.Optional(
                 CONF_INVERTER_POWER,
                 default=opts.get(CONF_INVERTER_POWER, default_inverter_power),
@@ -314,22 +284,42 @@ def build_entity_map(opts: Any) -> dict[str, tuple[str, str]]:
     return mapping
 
 
+class _BlankableEntitySelector(EntitySelector):
+    """Entity selector that also accepts a cleared field.
+
+    A bare function wrapper cannot be serialized into the options form.
+    Home Assistant then fails the submit and the next attempt validates
+    the options payload against this mapping schema, which rejects every
+    options key ("not a valid option"). Staying a real selector keeps the
+    mapping form renderable, and a blank ``""`` / ``None`` means "no entity".
+    """
+
+    def __call__(self, data: Any) -> Any:
+        if data is None or (isinstance(data, str) and not data.strip()):
+            return ""
+        return super().__call__(data)
+
+
 def detect_entities(
     hass: HomeAssistant,
     platform: str,
     name_map: dict[str, str],
+    predicate: Callable[[Any], bool] | None = None,
 ) -> dict[str, str]:
     """Auto-detect entities from the entity registry for a given platform.
 
     *platform* is the integration domain to search (e.g. ``"goodwe"``,
     ``"foxess_modbus"``).  *name_map* maps ``entity.original_name`` values
-    to ``CONF_*`` keys.
+    to ``CONF_*`` keys.  *predicate*, when given, drops entities that
+    do not belong to the inverter being configured.
     """
     detected: dict[str, str] = {}
     registry = er.async_get(hass)
 
     for entry in hass.config_entries.async_entries(platform):
         for entity in er.async_entries_for_config_entry(registry, entry.entry_id):
+            if predicate is not None and not predicate(entity):
+                continue
             conf_key = name_map.get(entity.original_name or "")
             if conf_key and conf_key not in detected:
                 detected[conf_key] = entity.entity_id

@@ -306,13 +306,25 @@ Response (`result`):
 ```json
 {
   "data": [
-    {"plantId": "...", "name": "...", ...}
+    {"stationID": "...", "name": "...", ...}
   ],
   "currentPage": 1,
   "pageSize": 10,
   "total": 1
 }
 ```
+
+The list is not ordered by the integration's configured inverter. The
+plant id on the real-time WebSocket (`plantId` query parameter) must be
+the `stationID` of the plant that contains that serial. Read it from
+the device record (`POST /op/v0/device/list` or
+`GET /op/v0/device/detail`, field `stationID` next to `deviceSN`). When
+those records omit `stationID`, `GET /op/v0/plant/detail?id=<stationID>`
+lists `modules[].deviceSN` for one plant. An account with a single
+plant can use that plant directly. An account with several plants must
+not assume `data[0]` is the configured inverter — `/op/v0/device/real/query`
+is already addressed by `sn`, but the WebSocket is addressed only by
+plant id. If no plant contains the serial, leave the WebSocket down.
 
 ### `GET /op/v0/device/detail?sn=<deviceSN>`
 
@@ -323,7 +335,9 @@ FoxESS app writes `capacity * 1050` watts as the default
 force-discharge power.
 
 Other useful fields: `deviceType` (model name string),
-`hasBattery`, `hasPV`, `status`.
+`hasBattery`, `hasPV`, `status`, and `stationID` (the plant this
+inverter belongs to — required to open the right WebSocket when the
+account has more than one plant).
 
 The response is single-shot per session for most clients; cache the
 result. Capacity does not change at runtime.
