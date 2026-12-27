@@ -1,13 +1,21 @@
 {
   "domain": "foxess_control",
   "name": "FoxESS Control",
-  "after_dependencies": ["lovelace"],
-  "codeowners": ["@nicois"],
+  "after_dependencies": [
+    "lovelace"
+  ],
+  "codeowners": [
+    "@nicois"
+  ],
   "config_flow": true,
-  "dependencies": ["http"],
+  "dependencies": [
+    "http"
+  ],
   "documentation": "https://github.com/nicois/foxess-control",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/nicois/foxess-control/issues",
-  "requirements": ["wasmtime>=29.0.0"],
-  "version": "1.0.23-beta.5"
+  "requirements": [
+    "wasmtime>=29.0.0"
+  ],
+  "version": "1.0.23-beta.5.1"
 }

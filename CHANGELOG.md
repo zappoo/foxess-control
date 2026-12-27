@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.23-beta.5.1 (fork)
+
+- Rebased fork onto upstream `v1.0.23-beta.5` (includes PRs #54, #56, #57 and the #47 schedule ownership fix).
+- Carries open PR #55 (`fix: suggest foxess_modbus entities only for this inverter`) on top.
 ## 1.0.23-beta.5
 
 ### Fixed
